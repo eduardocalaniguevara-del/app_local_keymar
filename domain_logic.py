@@ -1985,6 +1985,171 @@ def guardar_venta_tienda_local(datos: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+# ==============================================================================
+# DEUDA PERSONAL (consumo de tienda cargado a trabajadores) Y SU PAGO EN CAJA
+# Consumo: método "Consumo del Personal..." o "Cargar a la Cuenta" con trabajador y sin habitación.
+# Pago: fila en 2.Registro_Ventas_Tienda, producto "PAGO DEUDA PERSONAL — NOMBRE — MM/AAAA",
+#       método Efectivo (entra a la caja G1) o Yape. La columna Personal del pago va vacía para que
+#       la pestaña "DEUDA TIENDA PERSONAL" de la hoja no lo sume como consumo.
+# ==============================================================================
+PREFIJO_PAGO_DEUDA = "PAGO DEUDA PERSONAL"
+_SIN_ASIGNAR = "SIN ASIGNAR"
+_COMPARTIDO = "COMPARTIDO"
+
+
+def _es_consumo_personal(metodo: Any, hab: Any) -> bool:
+    m = re.sub(r"\s+", " ", str(metodo or "").strip().lower())
+    if "consumo del personal" in m:
+        return True
+    return ("cargar" in m or "carggar" in m) and "cuenta" in m and not str(hab or "").strip()
+
+
+def _nombre_deudor(personal: Any) -> str:
+    """El nombre tal como se cargó (ej. "LUCY, NANCY" queda como su propia cuenta para poder revisarla)."""
+    p = re.sub(r"\s+", " ", str(personal or "").strip().upper())
+    p = re.sub(r"\s*,\s*", ", ", p)
+    return p or _SIN_ASIGNAR
+
+
+def _mes_anterior(hoy: Any) -> str:
+    primero = hoy.replace(day=1) - timedelta(days=1)
+    return primero.strftime("%Y-%m")
+
+
+def _producto_pago_deuda(nombre: str, mes: str) -> str:
+    return f"{PREFIJO_PAGO_DEUDA} — {nombre} — {mes[5:7]}/{mes[0:4]}"
+
+
+def _leer_pago_deuda(producto: Any) -> Optional[Tuple[str, str]]:
+    m = re.match(rf"^{PREFIJO_PAGO_DEUDA}\s*[—-]\s*(.+?)\s*[—-]\s*(\d{{2}})/(\d{{4}})\s*$", str(producto or "").strip(), re.I)
+    return (m.group(1).strip().upper(), f"{m.group(3)}-{m.group(2)}") if m else None
+
+
+def _mes_de_fecha(fecha_dmy: Any) -> str:
+    f = normalizar_fecha_dmy(fecha_dmy)
+    return f"{f[6:10]}-{f[3:5]}" if f else ""
+
+
+def obtener_deuda_personal_local(datos: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    datos = datos or {}
+    mes = str(datos.get("mes") or "").strip() or _mes_anterior(datetime.now().date())
+    if not re.fullmatch(r"\d{4}-\d{2}", mes):
+        raise ValueError("Mes inválido (formato AAAA-MM).")
+    conn = get_connection()
+    try:
+        filas = conn.execute(
+            "SELECT * FROM ventas_tienda ORDER BY fecha_iso, rowid"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    personas: Dict[str, Dict[str, Any]] = {}
+
+    def ficha(nombre: str) -> Dict[str, Any]:
+        return personas.setdefault(nombre, {
+            "personal": nombre, "consumido": 0.0, "pagado": 0.0, "items": [], "pagos": [],
+            "cobrable": nombre not in (_SIN_ASIGNAR, _COMPARTIDO),
+        })
+
+    for r in filas:
+        pago = _leer_pago_deuda(r["producto"])
+        monto = round(float(r["subtotal"] or 0), 2)
+        if pago:
+            nombre, mes_deuda = pago
+            if mes_deuda == mes:
+                f = ficha(nombre)
+                f["pagado"] = round(f["pagado"] + monto, 2)
+                f["pagos"].append({
+                    "fecha": str(r["fecha_iso"] or r["fecha_dmy"] or ""), "monto": monto,
+                    "medio": str(r["metodo_pago"] or ""), "nroOp": str(r["nro_op_yape"] or ""),
+                })
+            continue
+        if not _es_consumo_personal(r["metodo_pago"], r["hab"]):
+            continue
+        nombre = _nombre_deudor(r["personal"])
+        if _mes_de_fecha(r["fecha_dmy"]) == mes:
+            f = ficha(nombre)
+            f["consumido"] = round(f["consumido"] + monto, 2)
+            f["items"].append({
+                "fecha": str(r["fecha_iso"] or r["fecha_dmy"] or ""), "producto": str(r["producto"] or ""),
+                "cantidad": int(r["cantidad"] or 0), "monto": monto, "personalOriginal": str(r["personal"] or ""),
+            })
+
+    def _orden_fecha(x: Dict[str, Any]) -> Any:
+        return _parse_ts_flexible(x["fecha"]) or datetime.min
+
+    lista = []
+    for f in personas.values():
+        if not f["items"]:
+            continue  # Solo quien consumió en el mes elegido
+        f["items"].sort(key=_orden_fecha)
+        f["pagos"].sort(key=_orden_fecha)
+        f["saldo"] = round(f["consumido"] - f["pagado"], 2)
+        lista.append(f)
+    lista.sort(key=lambda f: (not f["cobrable"], f["personal"]))
+    return {
+        "mes": mes,
+        "personas": lista,
+        "totalConsumido": round(sum(f["consumido"] for f in lista), 2),
+        "totalPagado": round(sum(f["pagado"] for f in lista), 2),
+        "totalSaldo": round(sum(f["saldo"] for f in lista if f["cobrable"]), 2),
+    }
+
+
+def pagar_deuda_personal_local(datos: Dict[str, Any]) -> Dict[str, Any]:
+    nombre = re.sub(r"\s+", " ", str(datos.get("personal") or "").strip().upper())
+    mes = str(datos.get("mes") or "").strip()
+    medio = str(datos.get("medio") or "").strip()
+    nro_op = str(datos.get("nroOp") or "").strip()
+    monto = round(parse_moneda(datos.get("monto")), 2)
+    if not nombre or nombre in (_SIN_ASIGNAR, _COMPARTIDO):
+        raise ValueError("Elige un trabajador. Los consumos sin nombre se asignan primero con el lápiz.")
+    if not re.fullmatch(r"\d{4}-\d{2}", mes):
+        raise ValueError("Mes inválido.")
+    if medio not in ("Efectivo", "Yape"):
+        raise ValueError("Elige Efectivo o Yape.")
+    if medio == "Yape" and not nro_op:
+        raise ValueError("Ingresa el N° de operación Yape.")
+    if monto <= 0:
+        raise ValueError("El monto debe ser mayor a 0.")
+    estado = next((f for f in obtener_deuda_personal_local({"mes": mes})["personas"] if f["personal"] == nombre), None)
+    saldo = estado["saldo"] if estado else 0.0
+    if saldo <= 0:
+        raise ValueError(f"{nombre} no tiene deuda pendiente en {mes[5:7]}/{mes[0:4]}.")
+    if monto > saldo + 0.009:
+        raise ValueError(f"El monto supera la deuda de {nombre} en {mes[5:7]}/{mes[0:4]} (S/ {saldo:.2f}).")
+
+    ahora = datetime.now()
+    ahora_ts = ahora.strftime("%d/%m/%Y %H:%M:%S")
+    fecha_log = ahora.strftime("%d/%m/%Y")
+    producto = _producto_pago_deuda(nombre, mes)
+    lote_uuid = str(uuid.uuid4())
+    with db_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO ventas_tienda (
+                venta_uuid, lote_uuid, estancia_uuid, id_estancia, fecha_iso, fecha_dmy,
+                producto, cantidad, metodo_pago, hab, personal, precio_unit, subtotal, nro_op_yape, synced
+            ) VALUES (?, ?, '', '', ?, ?, ?, 1, ?, '', '', ?, ?, ?, 0)
+            """,
+            (str(uuid.uuid4()), lote_uuid, ahora_ts, fecha_log, producto, medio, monto, monto, nro_op if medio == "Yape" else ""),
+        )
+        _encolar_operacion(
+            conn,
+            "TIENDA",
+            lote_uuid,
+            {
+                "lote_uuid": lote_uuid,
+                "ventas_rows": [[ahora_ts, fecha_log, producto, 1, medio, "", "", monto, monto, "",
+                                 f"Pago deuda personal {nombre}", nro_op if medio == "Yape" else ""]],
+                "estancia_updates": None,
+            },
+            delta_caja=monto if medio == "Efectivo" else 0.0,
+        )
+    return {"ok": True, "personal": nombre, "mes": mes, "monto": monto, "medio": medio,
+            "saldoRestante": round(saldo - monto, 2)}
+
+
 def guardar_gasto_local(datos: Dict[str, Any]) -> Dict[str, Any]:
     desc = str(datos.get("descripcion") or "").strip()
     monto = parse_moneda(datos.get("monto"))
@@ -3880,6 +4045,54 @@ def _ts_de_pago(pago_id: str, fecha_txt: Any) -> Optional[datetime]:
     return _parse_ts_flexible(fecha_txt)
 
 
+def _detector_pagos_borrados(conn) -> Any:
+    """Devuelve f(pago) -> ('Borrado', concepto) si la estancia del pago fue borrada; ('', '') si existe.
+    Si el ID no existe pero hay una estancia del mismo huésped, habitación y fecha sin pagos propios,
+    se toma como la misma estancia con otro ID (no se marca)."""
+    est_todas = conn.execute(
+        "SELECT estancia_uuid, id_timestamp_str, hab, huesped, ymd_in, ymd_out FROM estancias"
+    ).fetchall()
+    ids_existentes = {_canon_id_estancia(e["id_timestamp_str"]) for e in est_todas if e["id_timestamp_str"]}
+    uuids_existentes = {str(e["estancia_uuid"] or "").strip() for e in est_todas if e["estancia_uuid"]}
+
+    def _nom(s: Any) -> str:
+        return re.sub(r"[^A-Z]", "", unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode().upper())
+
+    est_por_hab_nom: Dict[Tuple[str, str], List[Any]] = {}
+    for e in est_todas:
+        est_por_hab_nom.setdefault((str(e["hab"] or "").strip(), _nom(e["huesped"])), []).append(e)
+    ids_con_pago = set()
+    for p in conn.execute("SELECT id_estancia FROM pagos").fetchall():
+        k = _canon_id_estancia(p["id_estancia"])
+        if k in ids_existentes:
+            ids_con_pago.add(k)
+
+    def estado(p: Any) -> Tuple[str, str]:
+        uid = str(p["estancia_uuid"] or "").strip()
+        pid = _canon_id_estancia(p["id_estancia"])
+        if (uid and uid in uuids_existentes) or (pid and pid in ids_existentes) or not pid:
+            return "", ""
+        try:
+            ymd_reg = int(datetime.strptime(pid[:10], "%d/%m/%Y").strftime("%Y%m%d"))
+        except ValueError:
+            return "", ""
+        mismas = [
+            e for e in est_por_hab_nom.get((str(p["hab"] or "").strip(), _nom(p["huesped"])), [])
+            if int(e["ymd_in"] or 0) - 1 <= ymd_reg <= int(e["ymd_out"] or 0)
+        ]
+        if any(_canon_id_estancia(e["id_timestamp_str"]) not in ids_con_pago for e in mismas):
+            return "", ""
+        if mismas:
+            nueva = max(mismas, key=lambda e: _canon_id_estancia(e["id_timestamp_str"]))
+            return "Borrado", (
+                f"🗑️ Registro borrado y vuelto a registrar ({_canon_id_estancia(nueva['id_timestamp_str'])[:16]}). "
+                "Este pago no cuenta."
+            )
+        return "Borrado", "🗑️ Registro de estancia borrado. Este pago no cuenta."
+
+    return estado
+
+
 def obtener_registro_pagos_local(filtros: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     f = filtros or {}
     fecha = str(f.get("fecha") or "").strip() or hoy_dmy()
@@ -3951,6 +4164,7 @@ def obtener_registro_pagos_local(filtros: Optional[Dict[str, Any]] = None) -> Di
 
         # 1. Cobros de estancias (pagos)
         raw_pagos = conn.execute("SELECT * FROM pagos ORDER BY rowid DESC LIMIT 1500").fetchall()
+        _estado_estancia_del_pago = _detector_pagos_borrados(conn)
         estancias_con_ajuste: Dict[str, List[Dict[str, Any]]] = {}
         for rp in raw_pagos:
             t_rp = str(rp["tipo_pago"] or "").strip().lower()
@@ -4001,8 +4215,13 @@ def obtener_registro_pagos_local(filtros: Optional[Dict[str, Any]] = None) -> Di
 
             concepto_txt = str(r["concepto"] or "").strip()
             fue_anulado_por_correccion = False
+            marca_borrado, concepto_borrado = _estado_estancia_del_pago(r)
 
-            if "[duplicado" in concepto_txt.lower():
+            if marca_borrado:
+                origen = marca_borrado
+                concepto_txt = f"{concepto_borrado} — {concepto_txt}" if concepto_txt else concepto_borrado
+                id_est_show = "Borrada"
+            elif "[duplicado" in concepto_txt.lower():
                 fue_anulado_por_correccion = True
             elif origen in ("Check-In", "Pago Posterior") and k_est:
                 ajustes_est = estancias_con_ajuste.get(k_est) or []
@@ -4017,10 +4236,10 @@ def obtener_registro_pagos_local(filtros: Optional[Dict[str, Any]] = None) -> Di
                     if medios_en_cero_estancia[k_est].get(medio_up, 1.0) <= 0.001:
                         fue_anulado_por_correccion = True
 
-            if fue_anulado_por_correccion:
+            if fue_anulado_por_correccion and not marca_borrado:
                 origen = "Ajuste Corregido"
                 concepto_txt = f"Registro de pago anulado por corrección o duplicación ({medio_val})"
-            elif origen == "Ajuste Corregido":
+            elif origen == "Ajuste Corregido" and not marca_borrado:
                 if monto_val < 0:
                     concepto_txt = f"Registro de pago anulado por corrección o duplicación ({medio_val})"
                 elif not concepto_txt or concepto_txt.lower().startswith("ajuste modificaci"):
@@ -4154,10 +4373,14 @@ def obtener_registro_pagos_local(filtros: Optional[Dict[str, Any]] = None) -> Di
         "tienda": 0.0,
         "neto": 0.0,
         "operaciones": len(sel),
+        "borrados": 0.0,
     }
 
     for x in sel:
         m_val = x["monto"]
+        if x["origen"] == "Borrado":
+            tot["borrados"] += m_val
+            continue
         m_medio = x["medio"].lower()
         if x["origen"] == "Gasto Efectivo":
             tot["gastos_efectivo"] += abs(m_val)
@@ -5626,18 +5849,8 @@ def eliminar_estancia_bd_admin_local(datos: Dict[str, Any]) -> Dict[str, Any]:
         efec_cobrado = round(float(actual["pago_ini_efec"] or 0) + float(actual["pago_post_efec"] or 0), 2)
         delta_caja = round(-efec_cobrado, 2)
 
-        pagos_vinc = conn.execute(
-            "SELECT pago_id, sheet_row FROM pagos WHERE (estancia_uuid != '' AND estancia_uuid = ?) OR (id_estancia != '' AND id_estancia = ?)",
-            (est_uuid_real, id_ts_real),
-        ).fetchall()
-        lista_pagos_vinc = [{"pago_id": r["pago_id"], "sheet_row": int(r["sheet_row"] or 0)} for r in pagos_vinc]
-        if lista_pagos_vinc:
-            conn.execute(
-                "DELETE FROM pagos WHERE (estancia_uuid != '' AND estancia_uuid = ?) OR (id_estancia != '' AND id_estancia = ?)",
-                (est_uuid_real, id_ts_real),
-            )
-            for pv in sorted([p["sheet_row"] for p in lista_pagos_vinc if p["sheet_row"] >= 2], reverse=True):
-                conn.execute("UPDATE pagos SET sheet_row = sheet_row - 1 WHERE sheet_row > ?", (pv,))
+        # Los pagos de la estancia NO se borran: quedan en Registro de Pagos marcados como "Borrado".
+        lista_pagos_vinc: List[Dict[str, Any]] = []
 
         conn.execute("DELETE FROM estancias WHERE estancia_uuid = ?", (est_uuid_real,))
         if s_row_real >= 3:
@@ -6328,12 +6541,36 @@ def obtener_registro_pagos_bd_local(datos: Optional[Dict[str, Any]] = None) -> D
 
         filas_out = []
         tot_monto = tot_ini_efec = tot_ini_elec = tot_post_efec = tot_post_elec = 0.0
+        tot_borrado = 0.0
+        estado_pago = _detector_pagos_borrados(conn)
 
         for r, f_dmy, _ in candidatos[:limite]:
             monto = round(float(r["monto"] or 0), 2)
             med = str(r["medio_pago"] or "").strip()
             tip = str(r["tipo_pago"] or "").strip()
             col_dest = _clasificar_columna_pago_estancia(med, tip)
+            marca_borrado, nota_borrado = estado_pago(r)
+
+            if marca_borrado:
+                tot_borrado = round(tot_borrado + monto, 2)
+                filas_out.append({
+                    "pagoId": r["pago_id"],
+                    "fila": int(r["sheet_row"] or 0),
+                    "fechaHora": r["fecha_iso"] or f_dmy,
+                    "fecha": f_dmy,
+                    "idEstancia": r["id_estancia"] or "",
+                    "hab": r["hab"] or "",
+                    "huesped": r["huesped"] or "",
+                    "monto": monto,
+                    "medioPago": med,
+                    "tipoPago": tip,
+                    "concepto": r["concepto"] or "",
+                    "nroOperacion": r["nro_operacion"] or "",
+                    "synced": int(r["synced"] or 0),
+                    "borrado": True,
+                    "notaBorrado": nota_borrado,
+                })
+                continue
 
             tot_monto = round(tot_monto + monto, 2)
             if col_dest == "pago_ini_efec":
@@ -6374,6 +6611,7 @@ def obtener_registro_pagos_bd_local(datos: Optional[Dict[str, Any]] = None) -> D
                 "iniElectronicoX": tot_ini_elec,
                 "postEfectivoY": tot_post_efec,
                 "postElectronicoZ": tot_post_elec,
+                "totalBorrado": tot_borrado,
             },
         }
     finally:
@@ -6587,7 +6825,7 @@ def _inyectar_rutas_en_servidor_activo() -> None:
                     "guardarConteoVitrina", "registrarCompraTienda",
                     "cerrarCompraPendienteTienda", "registrarMovimientoTienda",
                     "anularMovimientoAlmacen", "guardarCheckInGrupalEmpresa",
-                    "guardarPagoMasivo",
+                    "guardarPagoMasivo", "pagarDeudaPersonal",
                 })
 
             # Asegurar ruta /api/cuentas/pdf si el proceso era del 28/10
@@ -6698,6 +6936,10 @@ def _inyectar_rutas_en_servidor_activo() -> None:
                             args[2] if len(args) > 2 else None,
                             args[3] if len(args) > 3 else "",
                         )
+                    elif method_name == "obtenerDeudaPersonal":
+                        res = _dl_self.obtener_deuda_personal_local(args[0] if args else {})
+                    elif method_name == "pagarDeudaPersonal":
+                        res = _dl_self.pagar_deuda_personal_local(args[0] if args else {})
                     elif method_name == "obtenerDatosVitrina":
                         res = _dl_self.obtener_datos_vitrina_local()
                     elif method_name == "guardarConteoVitrina":

@@ -282,6 +282,7 @@
         <option value="Pago Posterior">💳 Pago Posterior</option>
         <option value="Tienda">🛒 Tienda</option>
         <option value="Ajuste Corregido">✏️ Ajuste Corregido</option>
+        <option value="Borrado">🗑️ Borrado</option>
         <option value="Extorno">↩️ Extorno</option>
       </select>
       <input type="text" id="pagosBuscar" oninput="pagosBuscarDebounce()" placeholder="🔍 Hab, huésped, N° op., producto..."
@@ -699,6 +700,11 @@
 
         <input type="text" id="vitrinaBuscar" oninput="filtrarTablaVitrina()" placeholder="🔍 Filtrar producto..."
                class="px-2.5 py-1 rounded-md border border-[#D8C7B8] text-xs bg-white w-40 focus:outline-hidden focus:ring-1 focus:ring-purple-600">
+        <button type="button" onclick="abrirDeudaPersonal()"
+                class="px-2.5 py-1 rounded-md font-extrabold bg-rose-700 hover:bg-rose-800 text-white text-xs shadow-xs cursor-pointer transition-colors"
+                title="Consumo de tienda cargado a los trabajadores, por mes, y su pago en caja">
+          👤 Deuda Personal
+        </button>
       </div>
 
       <div class="flex flex-wrap items-center gap-1.5">
@@ -5398,6 +5404,119 @@
     }).join('');
   }
 
+  // ---------------------------------------------------------------- Deuda Personal (Vitrina Tienda)
+  var DP = { mes: '', datos: null, abiertos: {} };
+  function dpMesAnterior() {
+    var d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - 1);
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+  }
+  function dpMesTxt(m) { return m ? m.slice(5, 7) + '/' + m.slice(0, 4) : ''; }
+  function dpModal() {
+    var el = document.getElementById('modalDeudaPersonal');
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = 'modalDeudaPersonal';
+    el.className = 'fixed inset-0 z-[80] hidden items-start justify-center bg-black/40 p-3 overflow-y-auto';
+    el.innerHTML =
+      '<div class="bg-white rounded-xl shadow-2xl w-full max-w-3xl border border-[#DFD2C5] mt-6">' +
+        '<div class="flex items-center justify-between gap-2 px-3 py-2 rounded-t-xl bg-rose-800 text-white">' +
+          '<div class="font-black text-sm">👤 Deuda Personal — consumo de tienda de los trabajadores</div>' +
+          '<button type="button" onclick="cerrarDeudaPersonal()" class="px-2 py-0.5 rounded bg-white/15 hover:bg-white/25 font-black cursor-pointer">✕</button>' +
+        '</div>' +
+        '<div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-[#EFE6DD] text-xs">' +
+          '<label class="font-black text-slate-700">Mes:</label>' +
+          '<input type="month" id="dpMes" onchange="cargarDeudaPersonal(this.value)" class="px-2 py-0.5 rounded border border-slate-300 font-bold">' +
+          '<span id="dpResumen" class="flex flex-wrap items-center gap-1.5 font-black text-[11px]"></span>' +
+        '</div>' +
+        '<div id="dpCuerpo" class="p-3 space-y-2 text-xs"></div>' +
+      '</div>';
+    el.addEventListener('click', function (e) { if (e.target === el) window.cerrarDeudaPersonal(); });
+    document.body.appendChild(el);
+    return el;
+  }
+  window.abrirDeudaPersonal = function () {
+    var el = dpModal();
+    el.classList.remove('hidden'); el.classList.add('flex');
+    var m = DP.mes || dpMesAnterior();
+    document.getElementById('dpMes').value = m;
+    window.cargarDeudaPersonal(m);
+  };
+  window.cerrarDeudaPersonal = function () {
+    var el = document.getElementById('modalDeudaPersonal');
+    if (el) { el.classList.add('hidden'); el.classList.remove('flex'); }
+  };
+  window.cargarDeudaPersonal = function (mes) {
+    DP.mes = mes || dpMesAnterior();
+    document.getElementById('dpCuerpo').innerHTML = '<div class="text-slate-400 font-bold py-6 text-center">Cargando…</div>';
+    runGas('obtenerDeudaPersonal', [{ mes: DP.mes }], function (res) { DP.datos = res; dpRender(); }, function (err) {
+      document.getElementById('dpCuerpo').innerHTML = '<div class="text-red-700 font-bold py-4">❌ ' + esc((err && err.message) || err) + '</div>';
+    });
+  };
+  function dpRender() {
+    var res = DP.datos || { personas: [] };
+    document.getElementById('dpResumen').innerHTML =
+      '<span class="px-2 py-0.5 rounded bg-slate-800 text-white">Consumido ' + dpMesTxt(res.mes) + ': ' + soles(res.totalConsumido) + '</span>' +
+      '<span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300">Pagado: ' + soles(res.totalPagado) + '</span>' +
+      '<span class="px-2 py-0.5 rounded ' + (res.totalSaldo > 0 ? 'bg-red-100 text-red-900 border border-red-300' : 'bg-slate-100 text-slate-600 border border-slate-300') + '">Debe: ' + soles(res.totalSaldo) + '</span>';
+    if (!res.personas.length) {
+      document.getElementById('dpCuerpo').innerHTML = '<div class="text-slate-400 font-bold py-6 text-center">Sin consumos del personal en ' + dpMesTxt(res.mes) + '.</div>';
+      return;
+    }
+    document.getElementById('dpCuerpo').innerHTML = res.personas.map(function (p, i) {
+      var abierto = !!DP.abiertos[p.personal];
+      var estado = !p.cobrable
+        ? '<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-black">⚠️ Corregir nombre</span>'
+        : (p.saldo <= 0.009 ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 font-black">✅ Pagado</span>'
+          : '<span class="px-1.5 py-0.5 rounded bg-red-100 text-red-900 border border-red-300 font-black">Debe ' + soles(p.saldo) + '</span>');
+      var items = p.items.map(function (it) {
+        return '<tr class="border-t border-slate-100"><td class="px-2 py-0.5 whitespace-nowrap">' + esc(it.fecha) + '</td><td class="px-2">' + esc(it.producto) +
+          (p.cobrable ? '' : ' <span class="text-slate-400">(' + esc(it.personalOriginal || 'sin nombre') + ')</span>') +
+          '</td><td class="px-2 text-center">' + it.cantidad + '</td><td class="px-2 text-right font-bold">' + soles(it.monto) + '</td></tr>';
+      }).join('');
+      var pagos = p.pagos.map(function (pg) {
+        return '<tr class="border-t border-emerald-100 bg-emerald-50/60"><td class="px-2 py-0.5 whitespace-nowrap">' + esc(pg.fecha) + '</td><td class="px-2 font-bold text-emerald-900" colspan="2">💵 Pago (' + esc(pg.medio) + (pg.nroOp ? ' · Op. ' + esc(pg.nroOp) : '') +
+          ')</td><td class="px-2 text-right font-black text-emerald-800">- ' + soles(pg.monto) + '</td></tr>';
+      }).join('');
+      var form = (p.cobrable && p.saldo > 0.009)
+        ? '<div class="flex flex-wrap items-center gap-1.5 mt-2 p-2 rounded-lg bg-rose-50 border border-rose-200">' +
+            '<span class="font-black text-rose-900">💵 Pagar:</span>' +
+            '<input type="number" step="0.10" min="0.10" id="dpMonto' + i + '" value="' + p.saldo.toFixed(2) + '" class="w-24 px-1.5 py-0.5 rounded border border-slate-300 font-black text-right">' +
+            '<select id="dpMedio' + i + '" onchange="document.getElementById(\'dpOp' + i + '\').classList.toggle(\'hidden\', this.value !== \'Yape\')" class="px-1.5 py-0.5 rounded border border-slate-300 font-bold"><option>Efectivo</option><option>Yape</option></select>' +
+            '<input type="text" id="dpOp' + i + '" placeholder="N° operación Yape" class="hidden w-36 px-1.5 py-0.5 rounded border border-purple-300">' +
+            '<button type="button" id="dpBtn' + i + '" onclick="pagarDeudaPersonalUI(' + i + ')" class="px-2.5 py-0.5 rounded bg-rose-700 hover:bg-rose-800 text-white font-black cursor-pointer">Registrar pago</button>' +
+            '<span class="text-[10.5px] text-slate-500">En efectivo entra a la caja.</span>' +
+          '</div>' : '';
+      return '<div class="rounded-lg border border-[#E6DCD2] bg-white">' +
+        '<div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 cursor-pointer hover:bg-amber-50/60" onclick="dpToggle(\'' + esc(p.personal) + '\')">' +
+          '<div><span class="font-black text-slate-900 text-[13px]">' + (abierto ? '▾ ' : '▸ ') + esc(p.personal) + '</span>' +
+          ' <span class="text-slate-500">· ' + p.items.length + ' consumo(s) · ' + soles(p.consumido) + (p.pagado ? ' · pagado ' + soles(p.pagado) : '') + '</span></div>' + estado +
+        '</div>' +
+        (abierto ? '<div class="px-2.5 pb-2"><table class="w-full text-[11px]"><thead class="text-[10px] uppercase text-slate-400"><tr><th class="px-2 text-left">Fecha</th><th class="px-2 text-left">Producto</th><th class="px-2">Cant.</th><th class="px-2 text-right">Monto</th></tr></thead><tbody>' + items + pagos + '</tbody></table>' + form + '</div>' : '') +
+      '</div>';
+    }).join('');
+  }
+  window.dpToggle = function (nombre) { DP.abiertos[nombre] = !DP.abiertos[nombre]; dpRender(); };
+  window.pagarDeudaPersonalUI = function (i) {
+    var p = DP.datos.personas[i];
+    var monto = Number(document.getElementById('dpMonto' + i).value) || 0;
+    var medio = document.getElementById('dpMedio' + i).value;
+    var op = (document.getElementById('dpOp' + i).value || '').trim();
+    if (!(monto > 0)) { alert('⚠️ Ingresa el monto.'); return; }
+    if (monto > p.saldo + 0.009) { alert('⚠️ El monto supera la deuda (' + soles(p.saldo) + ').'); return; }
+    if (medio === 'Yape' && !op) { alert('⚠️ Ingresa el N° de operación Yape.'); return; }
+    if (!confirm('¿Registrar pago de ' + soles(monto) + ' en ' + medio + ' de ' + p.personal + ' (deuda de ' + dpMesTxt(DP.mes) + ')?' + (medio === 'Efectivo' ? '\nEl dinero entra a la caja.' : ''))) return;
+    var btn = document.getElementById('dpBtn' + i);
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Guardando…'; }
+    runGas('pagarDeudaPersonal', [{ personal: p.personal, mes: DP.mes, monto: monto, medio: medio, nroOp: op }], function (res) {
+      DP.abiertos[p.personal] = true;
+      window.cargarDeudaPersonal(DP.mes);
+      if (typeof window.recargarDatos === 'function') window.recargarDatos();
+    }, function (err) {
+      if (btn) { btn.disabled = false; btn.textContent = 'Registrar pago'; }
+      alert('❌ ' + ((err && err.message) || err));
+    });
+  };
+
   window.filtrarTablaVitrina = function () {
     renderTablaFilasVitrina();
     if (gestionTiendaAbierto) {
@@ -5979,6 +6098,7 @@
           '<span class="px-2 py-0.5 rounded bg-white border border-purple-300 text-purple-900">📱 P.Ini Elec (X): ' + soles(R.iniElectronicoX) + '</span>' +
           '<span class="px-2 py-0.5 rounded bg-white border border-emerald-300 text-emerald-900">💵 P.Post Efec (Y): ' + soles(R.postEfectivoY) + '</span>' +
           '<span class="px-2 py-0.5 rounded bg-white border border-purple-300 text-purple-900">📱 P.Post Elec (Z): ' + soles(R.postElectronicoZ) + '</span>' +
+          (Number(R.totalBorrado) ? '<span class="px-2 py-0.5 rounded bg-slate-200 border border-slate-400 text-slate-700" title="Pagos de estancias borradas: no suman">🗑️ Borrados (no suman): ' + soles(R.totalBorrado) + '</span>' : '') +
         '</div>' +
         '<span class="text-[10.5px] font-bold ' + (admin ? 'text-emerald-800' : 'text-slate-500') + '">' +
           (admin ? '🔓 Modo Admin activo: al editar (✏️) o eliminar (🗑️) un pago también se sincronizan W, X, Y, Z de su estancia.' : '👁️ Vista Recepcionista (solo lectura).') +
@@ -6024,7 +6144,8 @@
         ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-black bg-emerald-100 text-emerald-900 border border-emerald-300">💵 ' + esc(f.medioPago) + '</span>'
         : '<span class="px-1.5 py-0.5 rounded text-[10px] font-black bg-purple-100 text-purple-900 border border-purple-300">📱 ' + esc(f.medioPago || '—') + '</span>';
 
-      return '<tr class="h-8 bg-white hover:bg-amber-50/60">' +
+      if (f.borrado) colEst = '🗑️ Estancia borrada';
+      return '<tr class="h-8 ' + (f.borrado ? 'bg-slate-100 text-slate-500' : 'bg-white') + ' hover:bg-amber-50/60"' + (f.borrado ? ' title="' + esc(f.notaBorrado) + '"' : '') + '>' +
         (admin
           ? '<td class="px-1 text-center border-r border-[#E6DCD2] whitespace-nowrap">' +
               '<button type="button" onclick="bdAbrirModalEditar(' + idx + ')" class="px-1.5 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-950 font-black text-[10px] border border-amber-300 cursor-pointer mr-0.5" title="Editar pago">✏️</button>' +
@@ -6034,7 +6155,7 @@
         '<td class="px-2 py-1 border-r border-[#E6DCD2] whitespace-nowrap"><div class="font-bold text-slate-800 text-[10.5px]">' + esc(f.fechaHora) + '</div><div class="text-[9.5px] text-slate-400">Fila #' + f.fila + (!f.synced ? ' • ⏳' : '') + '</div></td>' +
         '<td class="px-2 text-center font-black text-slate-900 border-r border-[#E6DCD2]">' + (esc(f.hab) || '<span class="text-slate-300">—</span>') + '</td>' +
         '<td class="px-2.5 font-bold text-slate-900 border-r border-[#E6DCD2]">' + esc(f.huesped) + '</td>' +
-        '<td class="px-2 text-right font-black ' + (Number(f.monto) < 0 ? 'text-red-700' : 'text-emerald-950') + ' border-r border-[#E6DCD2] bg-emerald-50/40">' + Number(f.monto || 0).toFixed(2) + '</td>' +
+        '<td class="px-2 text-right font-black ' + (f.borrado ? 'text-slate-400 line-through' : (Number(f.monto) < 0 ? 'text-red-700' : 'text-emerald-950')) + ' border-r border-[#E6DCD2] ' + (f.borrado ? '' : 'bg-emerald-50/40') + '">' + Number(f.monto || 0).toFixed(2) + '</td>' +
         '<td class="px-2 text-center border-r border-[#E6DCD2] whitespace-nowrap">' + badgeMed + '</td>' +
         '<td class="px-2 text-center font-bold text-slate-700 border-r border-[#E6DCD2]">' + esc(f.tipoPago) + '</td>' +
         '<td class="px-2 text-center font-black text-[10px] text-amber-950 border-r border-[#E6DCD2] whitespace-nowrap">' + colEst + '</td>' +
@@ -7827,7 +7948,8 @@
       'Gasto Efectivo': 'bg-rose-100 text-rose-900 border border-rose-300 font-black',
       'Ajuste': 'bg-amber-100 text-amber-900',
       'Ajuste Corregido': 'bg-amber-100 text-amber-950 border border-amber-300 font-black',
-      'Extorno': 'bg-red-100 text-red-900'
+      'Extorno': 'bg-red-100 text-red-900',
+      'Borrado': 'bg-slate-200 text-slate-700 border border-slate-400 font-black'
     };
     var todasLasFilas = res.filas || [];
     var filas = todasLasFilas.filter(function (f) {
@@ -7847,11 +7969,14 @@
         ? '<span class="px-1.5 py-0.5 rounded font-black text-[10px] bg-pink-100 text-pink-900 border border-pink-200">V. Tienda</span>'
         : (habTxt === '—' ? '<span class="text-slate-400">—</span>' : '<span class="font-black text-slate-900">' + esc(habTxt) + '</span>');
 
-      var montoHtml = neg
+      var esBorrado = f.origen === 'Borrado';
+      var montoHtml = esBorrado
+        ? '<span class="font-bold text-slate-400 line-through" title="No cuenta: la estancia fue borrada">' + soles(f.monto) + '</span>'
+        : neg
         ? '<span class="font-black text-rose-700 bg-rose-50 px-1 py-0.5 rounded border border-rose-200">- ' + soles(Math.abs(f.monto)) + '</span>'
         : '<span class="font-black text-emerald-800">' + soles(f.monto) + '</span>';
 
-      return '<tr class="hover:bg-amber-50/60 ' + (esGasto ? 'bg-rose-50/30' : '') + '">' +
+      return '<tr class="hover:bg-amber-50/60 ' + (esGasto ? 'bg-rose-50/30' : '') + (esBorrado ? ' bg-slate-100/80 text-slate-500' : '') + '">' +
         '<td class="px-2 py-1 text-center font-mono text-[10.5px] text-slate-700 font-black" title="' + esc(f.idEstanciaCompleto || f.idEstancia || '') + '">' + esc(f.idEstancia || '—') + '</td>' +
         '<td class="px-2 py-1 text-center font-semibold text-slate-700 whitespace-nowrap">' + esc(f.fecha) + ' <b>' + esc(f.hora) + '</b></td>' +
         '<td class="px-2 py-1 text-center">' + habHtml + '</td>' +
@@ -7859,7 +7984,7 @@
         '<td class="px-2 py-1 font-bold text-slate-900">' + esc(f.huesped) + '</td>' +
         '<td class="px-2 py-1 text-right whitespace-nowrap">' + montoHtml + '</td>' +
         '<td class="px-2 py-1 text-center"><span class="px-1.5 py-0.5 rounded font-bold text-[10px] ' + (badge[f.origen] || 'bg-slate-100 text-slate-800') + '">' + esc(f.origen) + '</span></td>' +
-        '<td class="px-2 py-1 text-slate-700">' + esc(f.concepto) + '</td>' +
+        '<td class="px-2 py-1 ' + (esBorrado ? 'text-slate-500 italic' : 'text-slate-700') + '">' + esc(f.concepto) + '</td>' +
         '<td class="px-2 py-1 text-center font-bold">' + esc(f.medio) + '</td>' +
         '<td class="px-2 py-1 text-slate-600 font-mono text-[10.5px]">' + esc(f.nroOp || '—') + '</td></tr>';
     }).join('') : '<tr><td colspan="10" class="px-3 py-6 text-center text-slate-400 font-semibold">Sin pagos ni movimientos para esta semana.</td></tr>';
