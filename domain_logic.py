@@ -7031,4 +7031,19 @@ def _inyectar_rutas_en_servidor_activo() -> None:
         pass
 
 
+def _inyectar_cuando_el_servidor_este_listo() -> None:
+    """Al arrancar desde cero, domain_logic se importa antes de que main defina /api/rpc:
+    espera a que exista la ruta y recién entonces registra los métodos nuevos (Deuda Personal, etc.)."""
+    for _ in range(240):
+        for _mod_name in ("main", "__main__"):
+            _m = _sys.modules.get(_mod_name)
+            _app = getattr(_m, "app", None) if _m else None
+            if _app and any(getattr(_r, "path", "") == "/api/rpc/{method_name}" for _r in getattr(_app, "routes", [])):
+                time.sleep(1.0)
+                _inyectar_rutas_en_servidor_activo()
+                return
+        time.sleep(0.5)
+
+
 _inyectar_rutas_en_servidor_activo()
+_threading.Thread(target=_inyectar_cuando_el_servidor_este_listo, name="InyectarRPC", daemon=True).start()
